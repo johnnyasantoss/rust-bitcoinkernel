@@ -538,13 +538,7 @@ extern "C" {
     #[must_use]
     pub fn btck_chain_parameters_create(chain_type: btck_ChainType) -> *mut btck_ChainParameters;
 
-    #[must_use]
-    pub fn btck_chain_parameters_create_signet(
-        challenge: *const c_void,
-        challenge_len: usize,
-    ) -> *mut btck_ChainParameters;
 
-    #[must_use]
     pub fn btck_chain_parameters_copy(
         chain_parameters: *const btck_ChainParameters,
     ) -> *mut btck_ChainParameters;
@@ -639,11 +633,6 @@ extern "C" {
         wipe_block_tree_db: c_int,
         wipe_chainstate_db: c_int,
     ) -> c_int;
-
-    pub fn btck_chainstate_manager_options_update_block_tree_db_in_memory(
-        chainstate_manager_options: *mut btck_ChainstateManagerOptions,
-        block_tree_db_in_memory: c_int,
-    );
 
     pub fn btck_chainstate_manager_options_update_chainstate_db_in_memory(
         chainstate_manager_options: *mut btck_ChainstateManagerOptions,
