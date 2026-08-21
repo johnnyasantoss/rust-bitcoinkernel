@@ -1,3 +1,4 @@
+use std::cmp::min;
 use std::env;
 use std::fmt;
 use std::process;
@@ -8,9 +9,8 @@ use bitcoin::hashes::Hash;
 use bitcoin::Transaction;
 use bitcoin::{PrivateKey, XOnlyPublicKey};
 use bitcoinkernel::{
-    prelude::*, Block, BlockSpentOutputs, BlockTreeEntry, ChainType, ChainstateManager,
-    ChainstateManagerBuilder, Context, ContextBuilder, KernelError, Log, Logger,
-    TransactionSpentOutputsRef,
+    prelude::*, BlockTreeEntry, ChainType, ChainstateManager, ChainstateManagerBuilder, Context,
+    ContextBuilder, KernelError, Log, Logger, TransactionSpentOutputsRef,
 };
 use env_logger::Builder;
 use log::LevelFilter;
@@ -86,10 +86,14 @@ impl SilentPaymentScanner {
     fn scan_chain(&mut self, chainman: &ChainstateManager) -> Result<(), ScanError> {
         let chain = chainman.active_chain();
         let tip_height = chain.height();
+        let start = min(0, tip_height - 100);
 
-        log::info!("Starting scan from genesis to tip {}", tip_height);
+        log::info!(
+            "Starting scan from previous 100 blocks or genesis to tip {}",
+            tip_height
+        );
 
-        for block_index in chain.iter() {
+        for block_index in chain.iter().skip(start as usize) {
             if block_index.height() % 10 == 0 {
                 log::info!("Scanning block {} / {}", block_index.height(), tip_height);
             }
@@ -104,9 +108,30 @@ impl SilentPaymentScanner {
         chainman: &ChainstateManager,
         block_index: &BlockTreeEntry,
     ) -> Result<(), ScanError> {
-        let spent_outputs: BlockSpentOutputs = chainman.read_spent_outputs(block_index)?;
-        let block: Block = chainman.read_block_data(block_index)?;
+        let spent_outputs = match chainman.read_spent_outputs(block_index) {
+            Ok(s) => s,
+            Err(KernelError::Internal(ref msg)) if msg.contains("Failed to read undo data") => {
+                log::info!(
+                    "No undo data at height {} (pruned), skipping",
+                    block_index.height()
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(ScanError::Kernel(e)),
+        };
+        let block = match chainman.read_block_data(block_index) {
+            Ok(b) => b,
+            Err(KernelError::Internal(ref msg)) if msg.contains("Failed to read block") => {
+                log::info!(
+                    "No block data at height {} (pruned), skipping",
+                    block_index.height()
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(ScanError::Kernel(e)),
+        };
 
+        let mut taproot_txs = 0u32;
         for (index, tx_spent_output) in spent_outputs.iter().enumerate() {
             let tx_index = index + 1;
             let tx_bytes = block.transaction(tx_index).unwrap().consensus_encode()?;
@@ -114,7 +139,16 @@ impl SilentPaymentScanner {
                 ScanError::InvalidInput(format!("Failed to deserialize transaction {}", e))
             })?;
             let tx_data = self.extract_transaction_data(tx, tx_spent_output)?;
-            self.scan_transaction(&tx_data)?;
+            if self.scan_transaction(&tx_data)? {
+                taproot_txs += 1;
+            }
+        }
+
+        if taproot_txs > 0 {
+            log::info!(
+                "Block {} had {taproot_txs} tx(s) with taproot outputs",
+                block_index.height()
+            );
         }
 
         Ok(())
@@ -159,7 +193,7 @@ impl SilentPaymentScanner {
         Ok(TransactionData { inputs, outputs })
     }
 
-    fn scan_transaction(&mut self, tx_data: &TransactionData) -> Result<(), ScanError> {
+    fn scan_transaction(&mut self, tx_data: &TransactionData) -> Result<bool, ScanError> {
         let input_pub_keys: Result<Vec<_>, _> = tx_data
             .inputs
             .iter()
@@ -175,12 +209,12 @@ impl SilentPaymentScanner {
             Ok(keys) => keys.into_iter().flatten().collect(),
             Err(e) => {
                 log::debug!("Failed to extract pubkeys: {}", e);
-                return Ok(());
+                return Ok(false);
             }
         };
 
         if input_pub_keys.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let pubkeys_ref: Vec<&PublicKey> = input_pub_keys.iter().collect();
@@ -219,8 +253,7 @@ impl SilentPaymentScanner {
             .collect();
 
         if pubkeys_to_check.is_empty() {
-            log::info!("pub keys to check is empty!");
-            return Ok(());
+            return Ok(false);
         }
 
         match self
@@ -239,7 +272,7 @@ impl SilentPaymentScanner {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -262,7 +295,7 @@ fn setup_logging() -> Result<Logger, KernelError> {
 fn create_context() -> Arc<Context> {
     Arc::new(
         ContextBuilder::new()
-            .chain_type(ChainType::Regtest)
+            .chain_type(ChainType::Signet)
             .build()
             .unwrap(),
     )
